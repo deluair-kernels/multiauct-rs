@@ -1,0 +1,11 @@
+[package]
+name = "multiauct-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/deluair/multiauct-rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+microlp = "0.9"
+clarabel = "0.11"
