@@ -2,7 +2,7 @@
 //! Each rival is an independent draw of an entire non-focal schedule.
 //! Values are weakly decreasing and constant on observed quantity blocks.
 //! No overbidding restriction is imposed, even on a marginal uniform-price bid.
-use crate::clear::{clear, Step};
+use crate::clear::{clear, clear_book, Step};
 use crate::Result;
 use microlp::{
     ComparisonOp::Le,
@@ -197,26 +197,46 @@ fn fit(i: &Input, bids: &[Vec<Step>], focal: usize, rep: usize) -> Result<Fit> {
             .map(|_| rivals[rng.index(rivals.len())])
             .collect()
     };
-    let max_len = bids.iter().map(Vec::len).max().unwrap() * bids.len();
-    let mut others = Vec::with_capacity(max_len);
+    let max_len = bids.iter().map(Vec::len).sum();
+    // Compress exact observed and deviation prices once. Resampled demand
+    // is common to every candidate schedule in the same draw.
+    let mut prices: Vec<_> = bids
+        .iter()
+        .chain(&schedules)
+        .flatten()
+        .map(|s| s.price)
+        .collect();
+    prices.sort_unstable_by(|a, b| b.total_cmp(a));
+    prices.dedup();
+    let index = |s: &Step| prices.binary_search_by(|p| s.price.total_cmp(p)).unwrap();
+    let ranked: Vec<Vec<_>> = pool
+        .iter()
+        .map(|schedule| schedule.iter().map(|s| (index(s), s.quantity)).collect())
+        .collect();
+    let plans: Vec<_> = schedules
+        .iter()
+        .map(|schedule| {
+            let mut q = vec![0.; prices.len()];
+            for s in schedule {
+                q[index(s)] += s.quantity;
+            }
+            q
+        })
+        .collect();
+    let mut demand = vec![0.; prices.len()];
     let mut stack = Vec::with_capacity(max_len);
     let n = own.len() + 1;
     let scale = i.supply * i.cap;
     let mut rows = vec![vec![0.; n + 1]; schedules.len()];
     for _ in 0..i.draws {
-        others.clear();
-        for _ in 0..pool.len() {
-            others.extend_from_slice(pool[rng.index(pool.len())]);
-        }
-        // Common rival draws make all the incentive comparisons paired.
-        for (schedule, row) in schedules.iter().zip(&mut rows) {
-            stack.clear();
-            stack.extend_from_slice(&others);
-            stack.extend_from_slice(schedule);
-            for s in &mut stack[others.len()..] {
-                s.focal = true;
+        demand.fill(0.);
+        for _ in 0..ranked.len() {
+            for &(p, q) in &ranked[rng.index(ranked.len())] {
+                demand[p] += q;
             }
-            let out = clear(&mut stack, i.supply);
+        }
+        for (plan, row) in plans.iter().zip(&mut rows) {
+            let out = clear_book(&prices, &demand, plan, i.supply);
             fill(own, out.quantity, row);
             row[n] += match i.format {
                 Format::Uniform => out.price * out.quantity,
