@@ -11,7 +11,9 @@
 //! # Ok::<(), String>(())
 //! ```
 pub type Result<T> = std::result::Result<T, String>;
+pub mod book;
 pub mod clear;
 pub mod fpsb;
 pub mod multi;
 pub mod package;
+pub mod regression;

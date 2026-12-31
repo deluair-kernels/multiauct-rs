@@ -1,138 +1,134 @@
+// Same 32-lane demand layout, integer widths and sorted scan as Replay::totals.
+#include <inttypes.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
 
+enum { LANES = 32, TILE = 8 };
 typedef struct {
-  double p, q;
-  int focal;
+  uint32_t price, demand[LANES];
 } Step;
 typedef struct {
-  double price, sold, revenue, own, pay;
+  size_t end;
+  uint32_t supply;
+} Book;
+typedef struct {
+  uint64_t sold, uniform, pay;
 } Outcome;
 
-static Outcome clear(Step *s, int n, double supply) {
-  Outcome o = {0};
-  while (n) {
-    double pivot = s[n / 2].p, equal = 0, focal = 0;
-    Outcome a = {0};
-    int hi = 0, lo = n;
-    for (int i = 0; i < lo;) {
-      Step b = s[i];
-      if (b.p < pivot) {
-        s[i] = s[--lo];
-        s[lo] = b;
-        continue;
-      }
-      if (b.p > pivot) {
-        s[i] = s[hi];
-        s[hi++] = b;
-        a.sold += b.q;
-        a.revenue += b.q * b.p;
-        if (b.focal) {
-          a.own += b.q;
-          a.pay += b.q * b.p;
+static __attribute__((noinline)) Outcome replay(const Step *restrict steps,
+                                                const Book *restrict books,
+                                                size_t first, size_t n) {
+  uint64_t sold[TILE] = {0}, uniform[TILE] = {0}, pay[TILE] = {0};
+  size_t start = first ? books[first - 1].end : 0;
+  for (size_t i = first; i < n; i++) {
+    for (int offset = 0; offset < LANES; offset += TILE) {
+      uint32_t left[TILE], price[TILE] = {0}, supply = books[i].supply;
+      for (int k = 0; k < TILE; k++)
+        left[k] = supply;
+      for (size_t j = start; j < books[i].end; j++) {
+        const Step *s = steps + j;
+        for (int k = 0; k < TILE; k++) {
+          uint32_t take =
+              left[k] < s->demand[k + offset] ? left[k] : s->demand[k + offset];
+          left[k] -= take;
+          if (take)
+            price[k] = s->price;
+          pay[k] += (uint64_t)s->price * take;
         }
-      } else {
-        equal += b.q;
-        if (b.focal)
-          focal += b.q;
       }
-      ++i;
+      for (int k = 0; k < TILE; k++) {
+        sold[k] += supply - left[k];
+        uniform[k] += (uint64_t)supply * (left[k] ? 0 : price[k]);
+      }
     }
-    if (hi && o.sold + a.sold >= supply) {
-      n = hi;
-      continue;
-    }
-    o.sold += a.sold;
-    o.revenue += a.revenue;
-    o.pay += a.pay;
-    o.own += a.own;
-    int filled = o.sold + equal >= supply;
-    double take = filled ? supply - o.sold : equal,
-           own = focal * (take / equal);
-    o.sold += take;
-    o.revenue += take * pivot;
-    o.own += own;
-    o.pay += own * pivot;
-    if (filled) {
-      o.price = pivot;
-      break;
-    }
-    s += lo;
-    n -= lo;
+    start = books[i].end;
+  }
+  Outcome o = {0};
+  for (int k = 0; k < TILE; k++) {
+    o.sold += sold[k];
+    o.uniform += uniform[k];
+    o.pay += pay[k];
   }
   return o;
-}
-static __attribute__((noinline)) Outcome sweep(void) {
-  Step steps[32];
-  Outcome sums = {0};
-  for (unsigned k = 0; k < 65536; k++) {
-    for (int i = 0; i < 4; i++)
-      for (int j = 0; j < 8; j++)
-        steps[i * 8 + j] = (Step){8 + ((k >> (4 * i)) & 15) - j, 1, i == 0};
-    Outcome o = clear(steps, 32, 15);
-    sums.price += o.price;
-    sums.sold += o.sold;
-    sums.revenue += o.revenue;
-    sums.own += o.own * 12;
-    sums.pay += o.pay * 12;
-  }
-  return sums;
-}
-static __attribute__((noinline)) Outcome book_sweep(void) {
-  Outcome sums = {0};
-  for (unsigned k = 0; k < 65536; k++) {
-    double other[23] = {0}, own[23] = {0};
-    for (int i = 0; i < 4; i++) {
-      int start = 15 - ((k >> (4 * i)) & 15);
-      double *col = i ? other : own;
-      for (int j = start; j < start + 8; j++)
-        col[j] += 1;
-    }
-    Outcome o = {0};
-    for (int j = 0; j < 23; j++) {
-      double p = 23 - j, q = own[j] + other[j];
-      if (o.sold + q >= 15) {
-        double take = 15 - o.sold, accepted = own[j] * (take / q);
-        o.price = p;
-        o.sold = 15;
-        o.revenue += p * take;
-        o.own += accepted;
-        o.pay += p * accepted;
-        break;
-      }
-      o.sold += q;
-      o.revenue += p * q;
-      o.own += own[j];
-      o.pay += p * own[j];
-    }
-    sums.price += o.price;
-    sums.sold += o.sold;
-    sums.revenue += o.revenue;
-    sums.own += o.own * 12;
-    sums.pay += o.pay * 12;
-  }
-  return sums;
 }
 static int64_t now(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
-static void measure(Outcome (*kernel)(void)) {
+typedef struct {
+  Step *steps;
+  Book *books;
+  size_t first, end;
+  Outcome value;
+} Job;
+static void *run(void *arg) {
+  Job *j = arg;
+  j->value = replay(j->steps, j->books, j->first, j->end);
+  return NULL;
+}
+int main(int argc, char **argv) {
+  if (argc != 2)
+    return 1;
+  int workers = atoi(argv[1]);
+  if (workers < 1 || workers > 64)
+    return 1;
+  FILE *f = fopen("target/books.txt", "r"),
+       *m = fopen("target/counts.bin", "rb");
+  size_t n, rows;
+  if (!f || !m || fscanf(f, "%zu%zu", &n, &rows) != 2)
+    return 1;
+  Step *steps = calloc(rows, sizeof(Step));
+  Book *books = calloc(n, sizeof(Book));
+  if (!steps || !books)
+    return 1;
+  size_t j = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (fscanf(f, "%zu%u", &books[i].end, &books[i].supply) != 2 ||
+        books[i].end > rows || books[i].end <= j)
+      return 1;
+    for (; j < books[i].end; j++) {
+      uint8_t counts[LANES];
+      uint32_t q;
+      if (fscanf(f, "%u%u", &steps[j].price, &q) != 2 ||
+          fread(counts, 1, LANES, m) != LANES)
+        return 1;
+      for (int k = 0; k < LANES; k++)
+        steps[j].demand[k] = counts[k] * q;
+    }
+  }
+  fclose(f);
+  fclose(m);
   for (int i = -1; i < 9; i++) {
     int64_t t = now();
     __asm__ volatile("" ::: "memory");
-    Outcome o = kernel();
+    pthread_t handles[64];
+    Job jobs[64];
+    for (int w = 0; w < workers; w++) {
+      jobs[w] =
+          (Job){steps, books, n * w / workers, n * (w + 1) / workers, {0}};
+      if (w == workers - 1)
+        run(&jobs[w]);
+      else if (pthread_create(&handles[w], NULL, run, &jobs[w]))
+        return 1;
+    }
+    Outcome o = jobs[workers - 1].value;
+    for (int w = 0; w < workers - 1; w++) {
+      if (pthread_join(handles[w], NULL))
+        return 1;
+      o.sold += jobs[w].value.sold;
+      o.uniform += jobs[w].value.uniform;
+      o.pay += jobs[w].value.pay;
+    }
     __asm__ volatile("" : : "m"(o) : "memory");
     int64_t dt = now() - t;
     if (i >= 0)
-      printf("%lld %.17g %.17g %.17g %.17g %.17g\n", (long long)dt, o.price,
-             o.sold, o.revenue, o.own, o.pay);
+      printf("%" PRId64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n", dt, o.sold,
+             o.uniform, o.pay);
   }
-}
-
-int main(void) {
-  measure(sweep);
-  measure(book_sweep);
+  free(books);
+  free(steps);
 }

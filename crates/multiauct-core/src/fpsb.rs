@@ -40,6 +40,8 @@ pub struct Outcome {
     pub expected_payment: f64,
     /// Sale revenue or expected savings relative to a unit outside cost.
     pub objective: f64,
+    /// Largest gain from any alternative bid on this mesh, across all types.
+    pub max_grid_regret: f64,
     pub curve: Vec<Point>,
 }
 
@@ -48,6 +50,33 @@ pub struct Point {
     pub bid: f64,
     /// Values or costs in input order, with any merged ring moved to the end.
     pub types: Vec<f64>,
+}
+
+// Expected profit is affine in type with increasing slope P(win | bid).
+// Best response indices are monotone, so a midpoint optimum bounds both halves.
+fn regret(
+    types: &[f64],
+    bids: &[f64],
+    wins: &[f64],
+    rows: std::ops::Range<usize>,
+    lo: usize,
+    hi: usize,
+) -> f64 {
+    if rows.is_empty() {
+        return 0.;
+    }
+    let mid = rows.start + rows.len() / 2;
+    let gain = |j: usize| (types[mid] - bids[j]) * wins[j];
+    let mut best = lo;
+    for j in lo + 1..=hi {
+        if gain(j) > gain(best) {
+            best = j
+        }
+    }
+    (gain(best) - gain(mid))
+        .max(0.)
+        .max(regret(types, bids, wins, rows.start..mid, lo, best))
+        .max(regret(types, bids, wins, mid + 1..rows.end, best, hi))
 }
 
 // At z=(product F_i)^(1/A), represent inverse values as z exp(l_i).
@@ -93,9 +122,9 @@ impl<'a> Grid<'a> {
         let power = self.total * (1. - 1. / n as f64);
         self.l.fill(0.);
         self.b[0] = r;
-        for j in 1..=steps {
+        for (j, bid) in self.b.iter_mut().enumerate().skip(1) {
             let z = r + j as f64 * h;
-            self.b[j] = (power * z + r * (r / z).powf(power)) / (1. + power);
+            *bid = (power * z + r * (r / z).powf(power)) / (1. + power);
         }
         for _ in 0..40 {
             let mut error: f64 = 0.;
@@ -136,6 +165,9 @@ impl<'a> Grid<'a> {
                     q += a * row.q;
                 }
                 let det = q * (1. - kp) + p * kq;
+                if !det.is_finite() || det == 0. {
+                    return Err("singular Newton system, check powers or mesh".into());
+                }
                 self.c[j + 1] = (-u * (1. - kp) - p * c) / det;
                 for (row, &a) in self.rows[j * n..(j + 1) * n].iter_mut().zip(self.a) {
                     row.k = (-a * row.v * (1. - kp) - p * row.k) / det;
@@ -244,6 +276,46 @@ impl<'a> Grid<'a> {
         })
     }
 
+    fn grid_regret(&self, r: f64) -> f64 {
+        let steps = self.b.len() - 1;
+        let mut types = vec![r; steps + 1];
+        let mut wins = vec![0.; steps + 1];
+        let mut largest: f64 = 0.;
+        // Evaluate the rivals' log CDF sum directly from the returned strategies.
+        let logs: Vec<_> = (0..=steps)
+            .map(|j| {
+                let z = r + (1. - r) * j as f64 / steps as f64;
+                self.a
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        a * (z.ln()
+                            + if j == 0 {
+                                0.
+                            } else {
+                                self.l[j * self.a.len() + i]
+                            })
+                    })
+                    .sum::<f64>()
+            })
+            .collect();
+        for (i, a) in self.a.iter().enumerate() {
+            for j in 0..=steps {
+                let z = r + (1. - r) * j as f64 / steps as f64;
+                if j != 0 {
+                    types[j] = z * self.l[j * self.a.len() + i].exp()
+                }
+                wins[j] = if z == 0. {
+                    0.
+                } else {
+                    (logs[j] - a * types[j].ln()).exp()
+                };
+            }
+            largest = largest.max(regret(&types, &self.b, &wins, 0..steps + 1, 0, steps));
+        }
+        largest
+    }
+
     fn outcome(mut self, input: &Input) -> Result<Outcome> {
         let price = |x: f64| if input.procurement { 1. - x } else { x };
         let reserve = if input.optimize {
@@ -257,6 +329,7 @@ impl<'a> Grid<'a> {
                 trade_probability: 0.,
                 expected_payment: 0.,
                 objective: 0.,
+                max_grid_regret: 0.,
                 curve: vec![],
             });
         }
@@ -292,6 +365,7 @@ impl<'a> Grid<'a> {
             reserve: price(reserve),
             trade_probability,
             expected_payment,
+            max_grid_regret: self.grid_regret(reserve),
             objective,
             curve,
         })

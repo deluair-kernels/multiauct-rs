@@ -53,6 +53,10 @@ pub struct Output {
     pub vcg: Vec<i64>,
     pub core: Vec<f64>,
     pub cuts: usize,
+    pub components: usize,
+    pub core_revenue: f64,
+    /// Positive part of the last separation residual, summed over components.
+    pub blocking_gain: f64,
 }
 
 fn optimize(problem: Problem) -> Result<Solution> {
@@ -155,6 +159,10 @@ fn wdp(input: &Input, excluded: Option<usize>, utility: &[f64]) -> Result<Alloca
 
 /// Maximize declared welfare. Zero and individually infeasible packages are skipped.
 pub fn allocate(input: &Input) -> Result<Allocation> {
+    validate(input)?;
+    wdp(input, None, &[])
+}
+fn validate(input: &Input) -> Result<()> {
     if input.supply.is_empty() {
         return Err("empty supply vector".into());
     }
@@ -174,7 +182,7 @@ pub fn allocate(input: &Input) -> Result<Allocation> {
     if total > 1 << 40 {
         return Err("aggregate bid value exceeds 2^40 ticks, rescale prices".into());
     }
-    wdp(input, None, &[])
+    Ok(())
 }
 
 /// Clarke pivot payments from deletion of each winning bidder's complete bid list.
@@ -275,9 +283,93 @@ fn project(caps: &[i64], cuts: &[Cut]) -> Result<Vec<f64>> {
     Ok(premium)
 }
 
-/// Generate violated coalition constraints until the adjusted WDP cannot block.
+// A bidder stays in one component even if its packages touch disjoint goods.
+// Across components both welfare and pivot sums are additive. The full core
+// restricts to each local core by including all other components in a coalition.
+fn components(input: &Input) -> Vec<Vec<usize>> {
+    let n = input.bidders.len();
+    let mut links = vec![Vec::new(); n];
+    let mut owner = vec![None::<usize>; input.supply.len()];
+    for (i, bidder) in input.bidders.iter().enumerate() {
+        for bid in &bidder.bids {
+            if bid.value == 0 || bid.quantities.iter().zip(&input.supply).any(|(q, s)| q > s) {
+                continue;
+            }
+            for (j, &q) in bid.quantities.iter().enumerate() {
+                if q == 0 {
+                    continue;
+                }
+                let k = *owner[j].get_or_insert(i);
+                if i != k {
+                    links[i].push(k);
+                    links[k].push(i)
+                }
+            }
+        }
+    }
+    let mut visited = vec![false; n];
+    let mut groups = Vec::new();
+    for i in 0..n {
+        if visited[i] {
+            continue;
+        }
+        visited[i] = true;
+        let mut stack = vec![i];
+        let mut group = Vec::new();
+        while let Some(j) = stack.pop() {
+            group.push(j);
+            for &k in &links[j] {
+                if !visited[k] {
+                    visited[k] = true;
+                    stack.push(k)
+                }
+            }
+        }
+        group.sort_unstable();
+        groups.push(group);
+    }
+    groups
+}
+
+/// Factor independent markets before solving the deletion and separation MILPs.
 pub fn solve(input: Input) -> Result<Output> {
-    let (winners, vcg) = vcg(&input)?;
+    validate(&input)?;
+    let groups = components(&input);
+    if groups.len() == 1 {
+        return price(&input);
+    }
+    let n = input.bidders.len();
+    let mut out = Output {
+        allocation: vec![vec![]; n],
+        welfare: 0,
+        vcg: vec![0; n],
+        core: vec![0.; n],
+        cuts: 0,
+        components: groups.len(),
+        core_revenue: 0.,
+        blocking_gain: 0.,
+    };
+    for group in groups {
+        let mut local = price(&Input {
+            supply: input.supply.clone(),
+            bidders: group.iter().map(|&i| input.bidders[i].clone()).collect(),
+        })?;
+        out.welfare += local.welfare;
+        out.cuts += local.cuts;
+        out.blocking_gain += local.blocking_gain;
+        out.core_revenue += local.core_revenue;
+        for (k, i) in group.into_iter().enumerate() {
+            out.allocation[i] = std::mem::take(&mut local.allocation[k]);
+            out.vcg[i] = local.vcg[k];
+            out.core[i] = local.core[k];
+        }
+    }
+    Ok(out)
+}
+
+fn price(input: &Input) -> Result<Output> {
+    let (winners, vcg) = vcg(input)?;
+    let mut blocking_gain = 0.;
     let free: Vec<_> = winners
         .values
         .iter()
@@ -294,7 +386,7 @@ pub fn solve(input: Input) -> Result<Output> {
             .zip(&core)
             .map(|(&v, p)| v as f64 - p)
             .collect();
-        let block = wdp(&input, None, &utility)?;
+        let block = wdp(input, None, &utility)?;
         let mut required = block.welfare;
         let mut paid = 0.;
         for (i, &v) in block.values.iter().enumerate() {
@@ -306,6 +398,7 @@ pub fn solve(input: Input) -> Result<Output> {
             }
         }
         if required as f64 - paid <= 1e-7 + 1e-9 * paid + 1e-14 * winners.welfare as f64 {
+            blocking_gain = (required as f64 - paid).max(0.);
             break;
         }
         let outside: Vec<_> = free
@@ -329,6 +422,9 @@ pub fn solve(input: Input) -> Result<Output> {
         }
     }
     Ok(Output {
+        components: 1,
+        core_revenue: core.iter().sum(),
+        blocking_gain,
         allocation: winners.allocation,
         welfare: winners.welfare,
         vcg,

@@ -1,25 +1,24 @@
 # Codebase ledger
 
-## Module map
+## Local release audit · 2026-12-31
 
-| Source | Responsibility and invariants |
+Baseline `78e98cb` had two synthetic sweeps, no native table reader, Monte Carlo inner integration only, repeated bootstrap preprocessing, repeated winner allocation for welfare, a single connected pricing model, and one Rust doctest. The release profile already selected optimization level 3, fat LTO and a single codegen unit. The previous verification script compiled the C reference without native CPU tuning and lacked R. The v2 comparison replaces that timing workload and retains analytical examples as correctness checks.
+
+| Path | Responsibility and checks |
 |---|---|
-| `crates/multiauct-core/src/clear.rs` | In-place three-way weighted selection and indexed demand books. Divide a tied block in proportion to demand. Return zero clearing price under excess supply. |
-| `multi.rs` | Whole-schedule resampling with paired deviations. LP variables represent nonincreasing block values, including a tail. Bootstrap streams depend on replicate index. Repricing preserves allocation. |
-| `package.rs` | Binary capacity and XOR constraints. OR separation charges utility once. Recompute integer welfare and feasibility, delete winners individually, separate coalitions and project onto the minimum-revenue face. |
-| `fpsb.rs` | Power-CDF boundary-value equations, Newton elimination, bid integration and reserve search. Procurement merges ring exponents under independence. |
-| `crates/multiauct-cli/src` | JSON dispatcher and in-process timing binary. |
-| `benchmarks/` | Clang reference, NumPy sorting oracle, SciPy pricing cross-check and [raw timings](../benchmarks/results.json). |
+| [data/MANIFEST.md](../data/MANIFEST.md), [extract.py](../scripts/extract.py) | Public FCC source ZIP digest and deterministic projection, staged PyBLP products and file hashes. Verification checks committed table widths, row counts and hashes locally. |
+| [book.rs](../crates/multiauct-core/src/book.rs) | Parse plain and gzip CSV by column name. Report dropped rows, reject inconsistent capacity and overflow, recover sorted bidder schedules. Prepare 32 resamples of each one-step book and reduce in eight-draw tiles with scoped workers. Aggregate payments are invariant to within-price order. |
+| [clear.rs](../crates/multiauct-core/src/clear.rs) | Weighted three-way partition and aligned histograms. Proportional marginal rationing, zero price under slack supply. Tested across 4,096 price configurations at five capacities. |
+| [multi.rs](../crates/multiauct-core/src/multi.rs) | Build focal price ranks and unique deviations once, share across bootstrap workers. Pair fill and cost differences before accumulation. One observed allocation supplies welfare weights. Exact count integration for up to nine rivals, seeded Monte Carlo otherwise. Report quantities, minimum regret, marginal endpoints and separate bootstrap intervals. |
+| [package.rs](../crates/multiauct-core/src/package.rs) | Keep all bids of each bidder together when splitting independent markets. Check integer capacity, exclusivity and welfare. Delete winners for Clarke pivots. Charge OR utility once during separation. LP minimizes revenue and Clarabel projects onto that face. Report cuts and residuals. |
+| [fpsb.rs](../crates/multiauct-core/src/fpsb.rs) | Power-CDF collocation, structured Newton elimination with singularity and monotonicity checks, reserve search and independent-cost ring transformation. Monotone best-response search measures grid regret. |
+| [regression.rs](../crates/multiauct-core/src/regression.rs) | Truncated SVD fits descriptive OLS. Leverage, effective rank, retained condition number, RSS, HC0–3, Bartlett HAC, CRV1–3 and fixed-design wild bootstrap SEs. Use rank-sized cluster matrices. Suppress undefined adjustments. |
+| [CLI](../crates/multiauct-cli/src/main.rs), [kernel](../crates/multiauct-cli/src/bin/kernel.rs) | JSON solvers and CSV entry points. The timing binary prepares inputs before warmup and times only the in-memory replay. |
+| [Rust integration tests](../crates/multiauct-core/tests/invariants.rs), [check.py](../benchmarks/check.py) | Analytical tie bounds, exact multi-step fills, seeded repeatability, observed payment identities, Day–Cramton pricing, 18 mixed OR/XOR auction enumerations with all coalition constraints, disconnected components, reserve and ring checks, full-grid payoff comparisons, rank deficiency, missing data and invalid input. |
+| [reference.c](../benchmarks/reference.c), [reference.R](../benchmarks/reference.R), [results.json](../benchmarks/results.json) | Same draws in C, Rust, R and NumPy. Compare serial and four-worker native kernels. Require exact equality of all three integer sums in every measured run. Record timings and regenerate the README comparison. |
 
-## VERIFIED · 2026-12-30 America/New_York
+## Verification evidence
 
-`scripts/verify.sh` exited 0 on macOS arm64. Formatting, release Clippy with warnings denied, locked build, Cargo release doctest, parity and workflow exclusion passed.
+Run [scripts/verify.sh](../scripts/verify.sh) at the repository root. Local checks use no hosted workflows. The FCC point estimate checks 126 weighted rival compositions against all 3,125 ordered draws. The replay uses 130,441 retained bids in 43,834 books and 1,402,688 bootstrap scenarios. The BLP regression checks coefficients, HC0–3, HAC and CRV1 against statsmodels, CRV2 against observation-space eigendecomposition and CRV3 against 20 deletion refits. Absolute tolerance is 1e−10. Bootstrap reproducibility is checked separately.
 
-- [Day and Cramton, Example 1](https://www.cramton.umd.edu/papers2005-2009/day-cramton-core-payments-for-combinatorial-auctions.pdf) recovered welfare 48, VCG (14, 12), core (17, 15). Grouping the local bids gave OR welfare 48 and XOR welfare 40.
-- The analytical one-unit tie with price 5 and tick 1 returned [5, 7] within 1e-6 under each format. Repeated seeded multi-step estimates matched. Welfare less revenue equaled aggregate surplus.
-- Two independent uniform bidders yielded revenue 1/3 without a reserve and 5/12 at the optimized reserve of 1/2 within 1e-6. The asymmetric mesh passed unilateral deviation checks. The transformed ring payment matched the complementary sale.
-- Across 65,536 profiles, both native methods and NumPy summed to (828696, 983040, 15677064, 2949120, 47031192) for price, sold units, discriminatory revenue, 12 times focal quantity and 12 times focal payment. Twelve clears the denominators for ties of up to four bidders.
-
-## Scope · 2026-12-30
-
-Finite deviations identify a restricted model. Percentile coverage under dependence, equilibrium rebidding after a rule change and regulator-scale MILP throughput remain unverified. The [README](../README.md) records model restrictions, numerical limitations and primary references.
+The public clock extract supports static sensitivity exercises only. The model does not implement the FCC clock protocol, strategic rebidding, joint endpoint coverage or correlated bidder costs. MILP optimality is subject to floating-point solver tolerances. Connected market search can be exponential. Grid regret applies only to the mesh. The replay benchmark excludes solver, I/O and preprocessing costs.
